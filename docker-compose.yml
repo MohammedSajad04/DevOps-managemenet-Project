@@ -1,0 +1,157 @@
+version: '3.8'
+
+services:
+  # Database for configuration, metrics, and incident history
+  postgres:
+    image: postgres:15-alpine
+    container_name: sparda-postgres
+    restart: always
+    environment:
+      POSTGRES_USER: sparda_user
+      POSTGRES_PASSWORD: sparda_password
+      POSTGRES_DB: sparda_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sparda_user -d sparda_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Message broker for Celery and WebSocket event synchronization
+  redis:
+    image: redis:7-alpine
+    container_name: sparda-redis
+    restart: always
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Vector database for Incident Memory and RAG functionality
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: sparda-qdrant
+    restart: always
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+
+  # FastAPI main backend & WebSocket Server
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: sparda-backend
+    restart: always
+    ports:
+      - "8000:8000"
+    environment:
+      - ENV=development
+      - DATABASE_URL=postgresql://sparda_user:sparda_password@postgres:5432/sparda_db
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - JWT_SECRET_KEY=sparda_super_secret_dev_key
+      - ACCESS_TOKEN_EXPIRE_MINUTES=1440
+      - QDRANT_URL=http://qdrant:6333
+      - AI_SERVICE_URL=http://ai-service:8001
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Celery worker process for anomaly detection & threshold alerts
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: sparda-celery-worker
+    command: celery -A app.celery_app.celery_app worker --loglevel=info
+    restart: always
+    environment:
+      - ENV=development
+      - DATABASE_URL=postgresql://sparda_user:sparda_password@postgres:5432/sparda_db
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - JWT_SECRET_KEY=sparda_super_secret_dev_key
+      - QDRANT_URL=http://qdrant:6333
+      - AI_SERVICE_URL=http://ai-service:8001
+      - C_FORCE_ROOT=true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Agentic AI Service (LangChain/Gemini loops & Qdrant RAG indexer)
+  ai-service:
+    build:
+      context: ./ai-service
+      dockerfile: Dockerfile
+    container_name: sparda-ai-service
+    restart: always
+    ports:
+      - "8001:8001"
+    environment:
+      - ENV=development
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      - BACKEND_URL=http://backend:8000
+    depends_on:
+      - qdrant
+
+  # Next.js frontend web dashboard
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: sparda-frontend
+    restart: always
+    ports:
+      - "3001:3000"
+    environment:
+      - NEXT_PUBLIC_BACKEND_URL=http://localhost:8000
+      - NEXT_PUBLIC_BACKEND_WS_URL=ws://localhost:8000
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+
+  # Lightweight system metrics & container agent running in container (monitors Docker socket and maps pseudo resource stats)
+  monitoring-agent:
+    build:
+      context: ./monitoring-agent
+      dockerfile: Dockerfile
+    container_name: sparda-monitoring-agent
+    restart: always
+    environment:
+      - BACKEND_WS_URL=ws://backend:8000/api/v1/agent/ws
+      - AGENT_TOKEN=sparda_agent_default_secret_token
+      - COLLECTION_INTERVAL=5
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  qdrant_data:
